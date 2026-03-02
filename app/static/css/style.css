@@ -372,18 +372,21 @@ button {
   opacity: 0.6;
 }
 
-#cameraButton {
+#shareScreenButton,
+#stopShareScreenButton {
   background-color: #ea4335;
   color: white;
 }
 
-#cameraButton:hover:not(:disabled) {
+#shareScreenButton:hover:not(:disabled),
+#stopShareScreenButton:hover:not(:disabled) {
   background-color: #d33426;
   box-shadow: var(--shadow);
   transform: translateY(-1px);
 }
 
-#cameraButton:disabled {
+#shareScreenButton:disabled,
+#stopShareScreenButton:disabled {
   background-color: #dadce0;
   color: #80868b;
   cursor: not-allowed;
@@ -771,7 +774,7 @@ button {
   }
 }
 
-/* Camera Preview Modal */
+/* Modal (e.g. for dialogs) */
 .modal {
   display: none;
   position: fixed;
@@ -858,13 +861,6 @@ button {
   justify-content: center;
   background-color: #000;
   border-radius: 0 0 1rem 1rem;
-}
-
-#cameraPreview {
-  width: 100%;
-  max-height: 480px;
-  border-radius: 0.5rem;
-  object-fit: contain;
 }
 
 .modal-footer {

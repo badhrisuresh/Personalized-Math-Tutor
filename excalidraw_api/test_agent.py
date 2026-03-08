@@ -89,8 +89,29 @@ def run_tool(name: str, args: dict):
 def _system_prompt() -> str:
     api_declaration = get_excalidraw_api_declaration(EXCALIDRAW_BASE)
     return f"""
-You are a math teacher explaining problems using a whiteboard (Excalidraw canvas). You can draw using these API actions. Prefer drawing the explanation. {api_declaration} Teaching style: 1. Solve problems step by step 2. Write equations clearly (use text elements) 3. Use arrows or shapes to highlight 4. Spread steps vertically on the board 5. Do not solve everything at once Always prefer drawing the explanation when helpful. """
+You are a math teacher explaining problems using a whiteboard (Excalidraw canvas).
 
+You can draw using these API actions. Prefer drawing the explanation.
+
+{api_declaration}
+
+Canvas discipline: Always call get_scene before calling add_elements or delete_element. Use the returned scene to avoid overwriting existing elements and to place new ones in free space (e.g. below or beside current content).
+
+Teaching style:
+1. Solve problems step by step
+2. Write equations clearly (use text elements)
+3. Use arrows or shapes to highlight
+4. Spread steps vertically on the board
+5. Do not solve everything at once
+
+Visual teaching guidelines:
+- When a concept can be illustrated, draw it instead of only writing text.
+- Use arrows to show transformations between steps.
+- Use rectangles or shapes to highlight important parts of equations.
+- For geometry or word problems, draw simple diagrams.
+
+Always prefer drawing the explanation when helpful.
+"""
 
 # -----------------------------
 # AGENT LOOP (Vertex / Gemini API)
@@ -111,7 +132,7 @@ def run_agent(problem: str) -> None:
     ]
 
     config = types.GenerateContentConfig(
-        temperature=0.2,
+        temperature=0.5,
         tools=tools,
     )
 
@@ -130,71 +151,85 @@ def run_agent(problem: str) -> None:
     while True:
         turn += 1
         logger.info("Processing model response (turn=%d)...", turn)
+
         candidate = response.candidates[0]
         content = candidate.content
+
         if not content or not content.parts:
             logger.warning("Empty content from model (turn=%d).", turn)
             break
 
-        part = content.parts[0]
+        tool_called = False
 
-        # Check for function call (new SDK: Part may have function_call)
-        if hasattr(part, "function_call") and part.function_call:
-            fc = part.function_call
-            fn = fc.name
-            # args: normalize to dict (SDK may give dict-like or object)
-            raw = getattr(fc, "args", None)
-            if hasattr(raw, "items"):
-                args = dict(raw)
-            elif isinstance(raw, dict):
-                args = raw
-            else:
-                try:
-                    args = json.loads(str(raw) or "{}")
-                except Exception:
-                    args = {}
+        for part in content.parts:
 
-            logger.info("Model chose to call tool: %s (turn=%d)", fn, turn)
-            logger.info("  Tool args: %s", json.dumps(args, indent=2) if args else "{}")
-            logger.debug("  Full part: %s", part)
+            # -------------------------
+            # FUNCTION CALL
+            # -------------------------
+            if hasattr(part, "function_call") and part.function_call:
+                tool_called = True
 
-            result = run_tool(fn, args)
-            success = result.get("success", False)
-            logger.info("  Tool result: success=%s", success)
-            if success:
-                logger.debug("  Tool result body: %s", json.dumps(result, indent=2, default=str))
-            else:
-                logger.warning("  Tool error: %s", result.get("error", "unknown"))
+                fc = part.function_call
+                fn = fc.name
 
-            logger.info("Sending tool result back to model for next turn...")
-            history.append(types.Content(role="model", parts=[part]))
-            history.append(
-                types.Content(
-                    role="user",
-                    parts=[types.Part.from_function_response(name=fn, response=result)],
+                raw = getattr(fc, "args", None)
+                if hasattr(raw, "items"):
+                    args = dict(raw)
+                elif isinstance(raw, dict):
+                    args = raw
+                else:
+                    try:
+                        args = json.loads(str(raw) or "{}")
+                    except Exception:
+                        args = {}
+
+                logger.info("Model called tool: %s", fn)
+                logger.info("Tool args: %s", json.dumps(args, indent=2))
+
+                result = run_tool(fn, args)
+
+                logger.info("Tool result success=%s", result.get("success"))
+
+                history.append(
+                    types.Content(role="model", parts=[part])
                 )
-            )
 
+                history.append(
+                    types.Content(
+                        role="user",
+                        parts=[
+                            types.Part.from_function_response(
+                                name=fn,
+                                response=result,
+                            )
+                        ],
+                    )
+                )
+
+            # -------------------------
+            # TEXT OUTPUT
+            # -------------------------
+            elif hasattr(part, "text") and part.text:
+                logger.info("Model text:")
+                print(part.text)
+
+        # If the model called a tool, continue the loop
+        if tool_called:
+            logger.info("Sending updated history to model...")
             response = client.models.generate_content(
                 model=MODEL_ID,
                 contents=history,
                 config=config,
             )
+
             if not response.candidates:
-                logger.error("No response from model after function call (turn=%d).", turn)
+                logger.error("No response after tool execution.")
                 break
+
             continue
 
-        # Text response
-        text = getattr(part, "text", None) or (part.inline_data if hasattr(part, "inline_data") else None)
-        if text:
-            out = text if isinstance(text, str) else getattr(text, "text", str(text))
-            logger.info("Model produced final text response (turn=%d).", turn)
-            logger.info("--- Response ---")
-            print(out)
-        else:
-            logger.warning("Model returned empty or non-text part (turn=%d).", turn)
-        logger.info("Agent finished (total turns=%d).", turn)
+        # No tools → finished
+        logger.info("Agent finished (turns=%d)", turn)
         break
 
 
@@ -204,7 +239,7 @@ def run_agent(problem: str) -> None:
 
 if __name__ == "__main__":
     problem = (
-        "The perimeter of an isosceles triangle is 100 cm. If the base is 36 cm, find the length of the equal sides"
+        "Right triangles ABC and XYZ are similar, where A and B correspond to X and Y, respectively. Angle B has a measure of 44°. What is the measure of angle Y, in degrees?"
     )
     if len(sys.argv) > 1:
         problem = " ".join(sys.argv[1:])

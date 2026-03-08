@@ -4,25 +4,36 @@ import asyncio
 import base64
 import json
 import logging
+import os
 import warnings
 from pathlib import Path
 
+# Load .env and set Vertex/API key BEFORE any google.* imports (SDK reads env at import time)
 from dotenv import load_dotenv
+
+_env_dir = Path(__file__).resolve().parent
+load_dotenv(_env_dir / ".env")
+
+_use_vertex = os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").strip().upper() in ("TRUE", "1", "YES")
+if _use_vertex:
+    os.environ.pop("GOOGLE_API_KEY", None)
+    # Some SDK code checks for exactly "True"
+    os.environ["GOOGLE_GENAI_USE_VERTEXAI"] = "True"
+
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from google import genai
 from google.adk.agents.live_request_queue import LiveRequestQueue
 from google.adk.agents.run_config import RunConfig, StreamingMode
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
+from google.genai.errors import APIError
 
-# Load environment variables from .env file BEFORE importing agent
-load_dotenv(Path(__file__).parent / ".env")
-
-# Import agent after loading environment variables
 # pylint: disable=wrong-import-position
-from google_search_agent.agent import agent  # noqa: E402
+from math_tutor_agent.agent import agent  # noqa: E402
+from math_tutor_agent.tools import capture_visual_context, cleanup_visual_context  # noqa: E402
 
 # Configure logging
 logging.basicConfig(
@@ -31,11 +42,43 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+if _use_vertex:
+    proj = os.environ.get("GOOGLE_CLOUD_PROJECT")
+    loc = os.environ.get("GOOGLE_CLOUD_LOCATION")
+    if not proj or not loc:
+        logger.warning(
+            "GOOGLE_GENAI_USE_VERTEXAI is True but GOOGLE_CLOUD_PROJECT (%r) and/or "
+            "GOOGLE_CLOUD_LOCATION (%r) are missing. Set them in %s/.env",
+            proj, loc, _env_dir,
+        )
+    else:
+        logger.info(
+            "Using Vertex AI (project=%s, location=%s). Env loaded from %s",
+            proj, loc, _env_dir,
+        )
+else:
+    if not os.environ.get("GOOGLE_API_KEY"):
+        logger.warning(
+            "Using Gemini API but GOOGLE_API_KEY is not set. Set it in %s/.env or "
+            "use Vertex by setting GOOGLE_GENAI_USE_VERTEXAI=True with project/location.",
+            _env_dir,
+        )
+
 # Suppress Pydantic serialization warnings
 warnings.filterwarnings("ignore", category=UserWarning, module="pydantic")
 
 # Application name constant
 APP_NAME = "bidi-demo"
+
+# Prompt for classifying whether the user wants the assistant to see their screen
+SCREEN_INTENT_CLASSIFY_PROMPT = """You are a classifier. Given the user's message (possibly from speech-to-text), determine if they are asking the assistant to look at or see their screen.
+
+Reply with exactly one word: YES or NO.
+
+Examples that should be YES: "look at my screen", "can you see this", "what do you see", "see what I'm seeing", "check my screen", "look at this".
+Examples that should be NO: "hello", "explain calculus", "what is 2+2", "help me with this problem" (without asking to look at screen).
+
+User message: """
 
 # ========================================
 # Phase 1: Application Initialization (once at startup)
@@ -199,7 +242,66 @@ async def websocket_endpoint(
                     )
                     live_request_queue.send_content(content)
 
-                # Handle image data
+                # Classify whether user wants assistant to see their screen
+                elif json_message.get("type") == "classify_screen_intent":
+                    user_text = json_message.get("text", "") or ""
+
+                    def _classify():
+                        client = genai.Client()
+                        response = client.models.generate_content(
+                            model="gemini-2.0-flash",
+                            contents=SCREEN_INTENT_CLASSIFY_PROMPT + user_text,
+                        )
+                        if response.text:
+                            raw = response.text.strip().upper()
+                            return "YES" in raw
+                        return False
+
+                    need_screen = await asyncio.to_thread(_classify)
+                    await websocket.send_text(
+                        json.dumps(
+                            {"type": "screen_intent_result", "needScreen": need_screen}
+                        )
+                    )
+
+                # Screen capture: image + transcript to attach to LLM input
+                elif json_message.get("type") == "screen_capture":
+                    logger.debug("Received screen_capture")
+                    screenshot_b64 = json_message.get("data", "")
+                    transcript = json_message.get("text", "") or ""
+                    mime_type = json_message.get("mimeType", "image/jpeg")
+                    
+                    if not screenshot_b64:
+                        logger.warning("Received screen_capture with empty data")
+                        continue
+                    
+                    screenshot_bytes = base64.b64decode(screenshot_b64)
+                    logger.debug(
+                        f"Decoded screen capture: {len(screenshot_bytes)} bytes, "
+                        f"mime_type: {mime_type}"
+                    )
+                    
+                    # Send transcript first if provided (as text content)
+                    if transcript:
+                        logger.debug(f"Sending screen capture transcript: {transcript}")
+                        content = types.Content(
+                            parts=[types.Part(text=transcript)]
+                        )
+                        live_request_queue.send_content(content)
+                    
+                    # Send image blob via send_realtime (works better for live streaming)
+                    logger.debug(
+                        f"Sending screen capture image blob: {len(screenshot_bytes)} bytes"
+                    )
+                    image_blob = types.Blob(mime_type=mime_type, data=screenshot_bytes)
+                    live_request_queue.send_realtime(image_blob)
+                    
+                    logger.info(
+                        f"Successfully sent screen capture to model: "
+                        f"{len(screenshot_bytes)} bytes, transcript: {bool(transcript)}"
+                    )
+
+                # Handle image data (legacy / direct image send)
                 elif json_message.get("type") == "image":
                     logger.debug("Received image data")
 
@@ -240,6 +342,12 @@ async def websocket_endpoint(
         logger.debug("asyncio.gather completed normally")
     except WebSocketDisconnect:
         logger.debug("Client disconnected normally")
+    except APIError as e:
+        # Handle normal WebSocket closure (code 1000) as a normal disconnection
+        if e.status_code == 1000:
+            logger.debug("WebSocket closed normally (code 1000)")
+        else:
+            logger.error(f"APIError in streaming tasks: {e}", exc_info=True)
     except Exception as e:
         logger.error(f"Unexpected error in streaming tasks: {e}", exc_info=True)
     finally:

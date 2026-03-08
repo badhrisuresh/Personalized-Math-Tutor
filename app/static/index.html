@@ -4,8 +4,8 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>ADK Gemini Live API Toolkit Demo</title>
-    <link rel="stylesheet" href="/static/css/style.css">
-    <script src="/static/js/app.js" type="module"></script>
+    <link rel="stylesheet" href="/static/css/style.css?v=2">
+    <script src="/static/js/app.js?v=2" type="module"></script>
   </head>
 
   <body>
@@ -44,7 +44,8 @@
               />
               <button type="submit" id="sendButton" disabled>Send</button>
               <button type="button" id="startAudioButton">Start Audio</button>
-              <button type="button" id="cameraButton">📷 Camera</button>
+              <button type="button" id="shareScreenButton">Share Screen</button>
+              <button type="button" id="stopShareScreenButton" style="display: none;">Stop Share</button>
             </div>
           </form>
         </div>
@@ -65,21 +66,7 @@
       </div>
     </div>
 
-    <!-- Camera Preview Modal -->
-    <div id="cameraModal" class="modal">
-      <div class="modal-content">
-        <div class="modal-header">
-          <h3>Camera Preview</h3>
-          <button id="closeCameraModal" class="close-btn">&times;</button>
-        </div>
-        <div class="modal-body">
-          <video id="cameraPreview" autoplay playsinline></video>
-        </div>
-        <div class="modal-footer">
-          <button id="cancelCamera" class="btn-secondary">Cancel</button>
-          <button id="captureImage" class="btn-primary">📷 Send Image</button>
-        </div>
-      </div>
-    </div>
+    <!-- Hidden video for screen capture (no modal) -->
+    <video id="screenCaptureVideo" autoplay playsinline style="position: absolute; width: 0; height: 0; opacity: 0; pointer-events: none;"></video>
   </body>
 </html>

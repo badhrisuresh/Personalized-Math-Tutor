@@ -21,7 +21,7 @@ This demo implements the complete ADK bidirectional streaming lifecycle:
 - **Session Resumption**: Reconnection support configured via `RunConfig`
 - **Concurrent Tasks**: Separate upstream/downstream async tasks for optimal performance
 - **Interactive UI**: Web interface with event console for monitoring Live API events
-- **Google Search Integration**: Agent equipped with `google_search` tool
+- **Math tutor agent**: System instructions and prompts for tutoring; optional Share Screen with intent-based screen capture
 
 ## Architecture
 
@@ -111,9 +111,9 @@ DEMO_AGENT_MODEL=gemini-2.5-flash-native-audio-preview-12-2025
 
 **Vertex AI Live API:**
 1. Enable Vertex AI API in [Google Cloud Console](https://console.cloud.google.com)
-2. Set up authentication using `gcloud auth application-default login`
-3. Set `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` in `.env`
-4. Set `GOOGLE_GENAI_USE_VERTEXAI=TRUE`
+2. Set up authentication: `gcloud auth application-default login`
+3. In `app/.env`: set `GOOGLE_GENAI_USE_VERTEXAI=TRUE`, `GOOGLE_CLOUD_PROJECT`, and `GOOGLE_CLOUD_LOCATION`
+4. Do **not** set `GOOGLE_API_KEY` when using Vertex (the app ignores it so the SDK uses Application Default Credentials)
 
 ### 4. Set SSL Certificate Path
 
@@ -137,7 +137,7 @@ From the `src/bidi-demo` directory, first change to the `app` subdirectory:
 cd app
 ```
 
-> **Note:** You must run from inside the `app` directory so Python can find the `google_search_agent` module. Running from the parent directory will fail with `ModuleNotFoundError: No module named 'google_search_agent'`.
+> **Note:** You must run from inside the `app` directory so Python can find the `math_tutor_agent` module. Running from the parent directory will fail with `ModuleNotFoundError: No module named 'math_tutor_agent'`.
 
 **Using uv (recommended):**
 
@@ -201,6 +201,13 @@ http://localhost:8000
 3. Receive audio responses with real-time transcription
 4. Click "Stop Audio" to end the audio session
 
+### Share Screen
+
+1. Click "Share Screen" and choose a window or screen to share
+2. When you speak and the model detects that you want it to see your screen (e.g. "look at my screen", "what do you see?"), a screenshot is captured and sent with your transcript
+3. The math tutor can then use the visual context to help you (e.g. with a problem on screen)
+4. Click "Stop Share" to stop sharing
+
 ## WebSocket API
 
 ### Endpoint
@@ -237,6 +244,16 @@ ws://localhost:8000/ws/{user_id}/{session_id}
 }
 ```
 
+**Client → Server (Screen capture, with optional transcript):**
+```json
+{
+  "type": "screen_capture",
+  "data": "base64_encoded_image_data",
+  "mimeType": "image/jpeg",
+  "text": "User transcript (optional)"
+}
+```
+
 **Client → Server (Audio):**
 - Send raw binary frames (PCM audio, 16kHz, 16-bit)
 
@@ -249,45 +266,49 @@ ws://localhost:8000/ws/{user_id}/{session_id}
 ```
 bidi-demo/
 ├── app/
-│   ├── google_search_agent/      # Agent definition module
-│   │   ├── __init__.py           # Package exports
-│   │   └── agent.py              # Agent configuration
-│   ├── main.py                   # FastAPI application and WebSocket endpoint
-│   ├── .env                      # Environment configuration (not in git)
-│   └── static/                   # Frontend files
-│       ├── index.html            # Main UI
+│   ├── math_tutor_agent/        # Agent definition module
+│   │   ├── __init__.py          # Package exports
+│   │   ├── agent.py             # Agent configuration
+│   │   ├── prompts.py            # System instructions for math tutor
+│   │   └── tools.py             # capture_visual_context, cleanup_visual_context
+│   ├── main.py                  # FastAPI application and WebSocket endpoint
+│   ├── .env                     # Environment configuration (not in git)
+│   └── static/                  # Frontend files
+│       ├── index.html           # Main UI
 │       ├── css/
-│       │   └── style.css         # Styling
+│       │   └── style.css        # Styling
 │       └── js/
-│           ├── app.js                    # Main application logic
-│           ├── audio-player.js           # Audio playback
-│           ├── audio-recorder.js         # Audio recording
-│           ├── pcm-player-processor.js   # Audio processing
+│           ├── app.js                   # Main application logic
+│           ├── audio-player.js          # Audio playback
+│           ├── audio-recorder.js        # Audio recording
+│           ├── pcm-player-processor.js  # Audio processing
 │           └── pcm-recorder-processor.js # Audio processing
-├── tests/                        # E2E tests and test logs
+├── tests/                       # E2E tests and test logs
 ├── pyproject.toml               # Python project configuration
 └── README.md                    # This file
 ```
 
 ## Code Overview
 
-### Agent Definition (app/google_search_agent/agent.py)
+### Agent Definition (app/math_tutor_agent/agent.py)
 
-The agent is defined in a separate module following ADK best practices:
+The agent is defined in a separate module following ADK best practices, with system instructions in `prompts.py`:
 
 ```python
+from .prompts import INSTRUCTION
+
 agent = Agent(
-    name="google_search_agent",
+    name="math_tutor_agent",
     model=os.getenv("DEMO_AGENT_MODEL", "gemini-2.5-flash-native-audio-preview-12-2025"),
-    tools=[google_search],
-    instruction="You are a helpful assistant that can search the web."
+    tools=[],
+    instruction=INSTRUCTION,
 )
 ```
 
-### Application Initialization (app/main.py:37-50)
+### Application Initialization (app/main.py)
 
 ```python
-from google_search_agent.agent import agent
+from math_tutor_agent.agent import agent
 
 app = FastAPI()
 session_service = InMemorySessionService()
@@ -326,7 +347,7 @@ The demo supports any Gemini model compatible with Live API:
 - `gemini-2.5-flash-native-audio-preview-12-2025` (Gemini Live API)
 - `gemini-live-2.5-flash-native-audio` (Vertex AI)
 
-Set the model via `DEMO_AGENT_MODEL` in `.env` or modify `app/google_search_agent/agent.py`.
+Set the model via `DEMO_AGENT_MODEL` in `.env` or modify `app/math_tutor_agent/agent.py`.
 
 For the latest model availability and features:
 - **Gemini Live API**: Check the [official Gemini API models documentation](https://ai.google.dev/gemini-api/docs/models)

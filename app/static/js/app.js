@@ -71,6 +71,8 @@ let currentOutputTranscriptionId = null;
 let currentOutputTranscriptionElement = null;
 let inputTranscriptionFinished = false; // Track if input transcription is complete for this turn
 let hasOutputTranscriptionInTurn = false; // Track if output transcription delivered the response
+let screenStream = null; // MediaStream from getDisplayMedia when Share Screen is active
+let pendingScreenTranscript = null; // Transcript to send with screen_capture after intent classification
 
 // Helper function to clean spaces between CJK characters
 // Removes spaces between Japanese/Chinese/Korean characters while preserving spaces around Latin text
@@ -340,9 +342,18 @@ function connectWebsocket() {
 
   // Handle incoming messages
   websocket.onmessage = function (event) {
-    // Parse the incoming ADK Event
-    const adkEvent = JSON.parse(event.data);
+    const raw = event.data;
+    const adkEvent = typeof raw === 'string' ? JSON.parse(raw) : raw;
     console.log("[AGENT TO CLIENT] ", adkEvent);
+
+    // Handle server-only message: screen intent classification result
+    if (adkEvent.type === 'screen_intent_result') {
+      if (adkEvent.needScreen && screenStream && pendingScreenTranscript != null) {
+        captureAndSendScreen(pendingScreenTranscript);
+      }
+      pendingScreenTranscript = null;
+      return;
+    }
 
     // Log to console panel
     let eventSummary = 'Event';
@@ -580,6 +591,11 @@ function connectWebsocket() {
           currentInputTranscriptionId = null;
           currentInputTranscriptionElement = null;
           inputTranscriptionFinished = true; // Prevent duplicate bubbles from late events
+          // If Share Screen is active, ask server to classify whether user wants to show screen
+          if (screenStream && websocket && websocket.readyState === WebSocket.OPEN) {
+            pendingScreenTranscript = cleanCJKSpaces(transcriptionText);
+            websocket.send(JSON.stringify({ type: 'classify_screen_intent', text: pendingScreenTranscript }));
+          }
         }
 
         scrollToBottom();
@@ -802,146 +818,87 @@ function base64ToArray(base64) {
 }
 
 /**
- * Camera handling
+ * Share Screen handling
  */
 
-const cameraButton = document.getElementById("cameraButton");
-const cameraModal = document.getElementById("cameraModal");
-const cameraPreview = document.getElementById("cameraPreview");
-const closeCameraModal = document.getElementById("closeCameraModal");
-const cancelCamera = document.getElementById("cancelCamera");
-const captureImageBtn = document.getElementById("captureImage");
+const shareScreenButton = document.getElementById("shareScreenButton");
+const stopShareScreenButton = document.getElementById("stopShareScreenButton");
+const screenCaptureVideo = document.getElementById("screenCaptureVideo");
 
-let cameraStream = null;
-
-// Open camera modal and start preview
-async function openCameraPreview() {
-  try {
-    // Request access to the user's webcam
-    cameraStream = await navigator.mediaDevices.getUserMedia({
-      video: {
-        width: { ideal: 768 },
-        height: { ideal: 768 },
-        facingMode: 'user'
-      }
-    });
-
-    // Set the stream to the video element
-    cameraPreview.srcObject = cameraStream;
-
-    // Show the modal
-    cameraModal.classList.add('show');
-
-  } catch (error) {
-    console.error('Error accessing camera:', error);
-    addSystemMessage(`Failed to access camera: ${error.message}`);
-
-    // Log to console
-    addConsoleEntry('error', 'Camera access failed', {
-      error: error.message,
-      name: error.name
-    }, '⚠️', 'system');
-  }
-}
-
-// Close camera modal and stop preview
-function closeCameraPreview() {
-  // Stop the camera stream
-  if (cameraStream) {
-    cameraStream.getTracks().forEach(track => track.stop());
-    cameraStream = null;
-  }
-
-  // Clear the video source
-  cameraPreview.srcObject = null;
-
-  // Hide the modal
-  cameraModal.classList.remove('show');
-}
-
-// Capture image from the live preview
-function captureImageFromPreview() {
-  if (!cameraStream) {
-    addSystemMessage('No camera stream available');
+async function startShareScreen() {
+  if (!navigator.mediaDevices?.getDisplayMedia) {
+    const isInsecure = !navigator.mediaDevices;
+    let msg = isInsecure
+      ? 'Screen sharing requires a secure context (HTTPS or localhost).'
+      : 'This browser does not support screen sharing (getDisplayMedia).';
+    if (isInsecure && window.location.hostname === '0.0.0.0') {
+      msg += ' Open http://localhost:' + (window.location.port || '8000') + ' or http://127.0.0.1:' + (window.location.port || '8000') + ' instead.';
+    }
+    addSystemMessage(`Failed to share screen: ${msg}`);
+    addConsoleEntry('error', 'Share screen failed', { error: msg }, '⚠️', 'system');
     return;
   }
-
   try {
-    // Create canvas to capture the frame
+    screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+    screenCaptureVideo.srcObject = screenStream;
+    shareScreenButton.style.display = 'none';
+    stopShareScreenButton.style.display = 'inline-block';
+    addSystemMessage("Screen sharing on – the model can see your screen when you ask.");
+    screenStream.getVideoTracks()[0].addEventListener('ended', () => {
+      stopShareScreen();
+    });
+  } catch (error) {
+    console.error('Error sharing screen:', error);
+    addSystemMessage(`Failed to share screen: ${error.message}`);
+    addConsoleEntry('error', 'Share screen failed', { error: error.message, name: error.name }, '⚠️', 'system');
+  }
+}
+
+function stopShareScreen() {
+  if (screenStream) {
+    screenStream.getTracks().forEach(track => track.stop());
+    screenStream = null;
+  }
+  screenCaptureVideo.srcObject = null;
+  shareScreenButton.style.display = 'inline-block';
+  stopShareScreenButton.style.display = 'none';
+  pendingScreenTranscript = null;
+}
+
+function captureAndSendScreen(transcript) {
+  if (!screenStream || !screenCaptureVideo.videoWidth) {
+    return;
+  }
+  try {
     const canvas = document.createElement('canvas');
-    canvas.width = cameraPreview.videoWidth;
-    canvas.height = cameraPreview.videoHeight;
+    canvas.width = screenCaptureVideo.videoWidth;
+    canvas.height = screenCaptureVideo.videoHeight;
     const context = canvas.getContext('2d');
-
-    // Draw current video frame to canvas
-    context.drawImage(cameraPreview, 0, 0, canvas.width, canvas.height);
-
-    // Convert canvas to data URL for display
-    const imageDataUrl = canvas.toDataURL('image/jpeg', 0.85);
-
-    // Display the captured image in the chat
-    const imageBubble = createImageBubble(imageDataUrl, true);
-    messagesDiv.appendChild(imageBubble);
-    scrollToBottom();
-
-    // Convert canvas to blob for sending to server
+    context.drawImage(screenCaptureVideo, 0, 0, canvas.width, canvas.height);
     canvas.toBlob((blob) => {
-      // Convert blob to base64 for sending to server
       const reader = new FileReader();
       reader.onloadend = () => {
-        const base64data = reader.result.split(',')[1]; // Remove data:image/jpeg;base64, prefix
-        sendImage(base64data);
+        const base64data = reader.result.split(',')[1];
+        if (websocket && websocket.readyState === WebSocket.OPEN) {
+          websocket.send(JSON.stringify({
+            type: 'screen_capture',
+            data: base64data,
+            mimeType: 'image/jpeg',
+            text: transcript || ''
+          }));
+          console.log("[CLIENT TO AGENT] Sent screen capture with transcript");
+        }
       };
       reader.readAsDataURL(blob);
-
-      // Log to console
-      addConsoleEntry('outgoing', `Image captured: ${blob.size} bytes (JPEG)`, {
-        size: blob.size,
-        type: 'image/jpeg',
-        dimensions: `${canvas.width}x${canvas.height}`
-      }, '📷', 'user');
     }, 'image/jpeg', 0.85);
-
-    // Close the camera modal
-    closeCameraPreview();
-
   } catch (error) {
-    console.error('Error capturing image:', error);
-    addSystemMessage(`Failed to capture image: ${error.message}`);
-
-    // Log to console
-    addConsoleEntry('error', 'Image capture failed', {
-      error: error.message,
-      name: error.name
-    }, '⚠️', 'system');
+    console.error('Error capturing screen:', error);
+    addSystemMessage(`Failed to capture screen: ${error.message}`);
   }
 }
 
-// Send image to server
-function sendImage(base64Image) {
-  if (websocket && websocket.readyState === WebSocket.OPEN) {
-    const jsonMessage = JSON.stringify({
-      type: "image",
-      data: base64Image,
-      mimeType: "image/jpeg"
-    });
-    websocket.send(jsonMessage);
-    console.log("[CLIENT TO AGENT] Sent image");
-  }
-}
-
-// Event listeners
-cameraButton.addEventListener("click", openCameraPreview);
-closeCameraModal.addEventListener("click", closeCameraPreview);
-cancelCamera.addEventListener("click", closeCameraPreview);
-captureImageBtn.addEventListener("click", captureImageFromPreview);
-
-// Close modal when clicking outside of it
-cameraModal.addEventListener("click", (event) => {
-  if (event.target === cameraModal) {
-    closeCameraPreview();
-  }
-});
+shareScreenButton.addEventListener("click", startShareScreen);
+stopShareScreenButton.addEventListener("click", stopShareScreen);
 
 /**
  * Audio handling

@@ -320,6 +320,16 @@ TEACHING FLOW — LEFT HALF ONLY (use one add_elements call per step; keep all x
 4. Final answer + complexity: text with result and O(n) analysis.
 5. When done, reply with text only (e.g. "Explanation complete.") and stop calling tools. You will then be asked to add the Python code on the right.
 
+EXPLANATION FLOW:
+After each add_elements call you will be asked to explain what you just drew.
+Provide a clear, concise verbal explanation as if you are talking to the student out loud.
+This text will be converted to speech, so:
+- Use natural, conversational language (e.g. "So here I've drawn the array with four cells...")
+- Do NOT use markdown, bullet points, or special formatting — just plain spoken sentences
+- Focus on what you just drew and WHY it matters for understanding the problem
+- Keep each explanation to 2-4 sentences
+After your explanation, wait for the instruction to continue with the next step.
+
 CODE PHASE (only when prompted): When asked to add the Python code, use add_elements with x >= 400. Use text elements for the Leetcode-style solution (e.g. "class Solution:", "def twoSum(self, nums: List[int], target: int) -> List[int]:", code lines). One line of code per text element, or a single multi-line text. Start at y=0 for the code block; it will be stacked with existing content.
 
 Keep it clean: no random shapes, no orphaned labels, no partial diagrams.
@@ -370,6 +380,8 @@ def run_agent(problem: str) -> None:
     tool_called = False
     retried_empty = False
     code_phase_requested = False  # After explanation done, we ask for Python code on right half
+    awaiting_explanation = False  # True after add_elements; waiting for verbal explanation
+    right_side_drawn = False      # True once elements with x >= RIGHT_COLUMN_X_THRESHOLD are drawn
     while True:
         turn += 1
         logger.info("Processing model response (turn=%d)...", turn)
@@ -407,6 +419,7 @@ def run_agent(problem: str) -> None:
         # append ONE model turn (full content preserving thought_signature) and
         # ONE user turn with all function responses.
         tool_called = False
+        had_add_elements = False
         fn_response_parts: list = []
 
         for part in content.parts:
@@ -430,7 +443,13 @@ def run_agent(problem: str) -> None:
                 logger.info("Tool args: %s", json.dumps(args, indent=2))
 
                 if fn == "add_elements":
+                    had_add_elements = True
                     elements = args.get("elements") or []
+                    if any(
+                        isinstance(el, dict) and el.get("x", 0) >= RIGHT_COLUMN_X_THRESHOLD
+                        for el in elements
+                    ):
+                        right_side_drawn = True
                     cursor_y[0] = _apply_batch_offset(
                         elements, cursor_y[0], left_half_max_right
                     )
@@ -447,16 +466,30 @@ def run_agent(problem: str) -> None:
                 )
 
             elif hasattr(part, "text") and part.text:
-                logger.info("Model text:")
-                print(part.text)
+                if awaiting_explanation:
+                    print("-" * 60)
+                    print(part.text)
+                    print("-" * 60)
+                else:
+                    logger.info("Model text:")
+                    print(part.text)
 
         if tool_called:
-            # Append the full model content (preserves thought_signature)
             history.append(content)
-            history.append(types.Content(role="user", parts=fn_response_parts))
+            user_parts = fn_response_parts[:]
+            awaiting_explanation = False
+            if had_add_elements:
+                awaiting_explanation = True
+                user_parts.append(types.Part.from_text(
+                    text=(
+                        "Now explain to the student what you just drew on the "
+                        "whiteboard. Speak naturally as if talking out loud — this "
+                        "will be converted to speech audio. Do not call any tools, "
+                        "just explain verbally."
+                    )
+                ))
+            history.append(types.Content(role="user", parts=user_parts))
 
-        # If the model called a tool, continue the loop
-        if tool_called:
             logger.info("Sending updated history to model...")
             response = client.models.generate_content(
                 model=MODEL_ID,
@@ -470,29 +503,51 @@ def run_agent(problem: str) -> None:
 
             continue
 
-        # No tools this turn: either explanation just finished or code phase finished
+        # No tools this turn
         history.append(content)
-        if not code_phase_requested:
-            code_phase_requested = True
-            code_prompt = (
-                "Explanation received. Now add the Python Leetcode-style solution on the RIGHT half of the canvas. "
-                "Use add_elements with x >= 400 for all code elements. "
-                "Include the solution (e.g. class Solution, def method with proper signature, and the implementation). "
-                "Use one text element per line of code, or a single multi-line text. Start the code block at y=0 (it will be stacked)."
-            )
+
+        if awaiting_explanation:
+            awaiting_explanation = False
+            logger.info("Explanation received (audio would play here). Prompting model to continue...")
             history.append(
-                types.Content(role="user", parts=[types.Part.from_text(text=code_prompt)])
+                types.Content(role="user", parts=[types.Part.from_text(
+                    text="The student has heard your explanation. Continue with the next step of your teaching."
+                )])
             )
-            logger.info("Requesting Python code on right half of canvas...")
             response = client.models.generate_content(
                 model=MODEL_ID,
                 contents=history,
                 config=config,
             )
             if not response.candidates:
-                logger.error("No response when requesting code phase.")
+                logger.error("No response after explanation prompt.")
                 break
             continue
+
+        if not code_phase_requested:
+            code_phase_requested = True
+            if right_side_drawn:
+                logger.info("Code already drawn on right side — skipping code phase prompt.")
+            else:
+                code_prompt = (
+                    "Explanation received. Now add the Python Leetcode-style solution on the RIGHT half of the canvas. "
+                    "Use add_elements with x >= 400 for all code elements. "
+                    "Include the solution (e.g. class Solution, def method with proper signature, and the implementation). "
+                    "Use one text element per line of code, or a single multi-line text. Start the code block at y=0 (it will be stacked)."
+                )
+                history.append(
+                    types.Content(role="user", parts=[types.Part.from_text(text=code_prompt)])
+                )
+                logger.info("Requesting Python code on right half of canvas...")
+                response = client.models.generate_content(
+                    model=MODEL_ID,
+                    contents=history,
+                    config=config,
+                )
+                if not response.candidates:
+                    logger.error("No response when requesting code phase.")
+                    break
+                continue
 
         # Code phase already done → finished
         logger.info("Agent finished (turns=%d)", turn)

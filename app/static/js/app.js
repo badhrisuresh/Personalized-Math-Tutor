@@ -72,7 +72,10 @@ let currentOutputTranscriptionElement = null;
 let inputTranscriptionFinished = false; // Track if input transcription is complete for this turn
 let hasOutputTranscriptionInTurn = false; // Track if output transcription delivered the response
 let screenStream = null; // MediaStream from getDisplayMedia when Share Screen is active
-let pendingScreenTranscript = null; // Transcript to send with screen_capture after intent classification
+let awaitingScreenQuery = false;      // Waiting for server screen classification result
+let screenQueryEventBuffer = [];      // Buffered server events while awaiting classification
+let screenQueryDiscarding = false;    // Discarding stale events after screen-needed interrupt
+let screenDiscardTimer = null;        // Safety timeout for the discard phase
 
 // Helper function to clean spaces between CJK characters
 // Removes spaces between Japanese/Chinese/Korean characters while preserving spaces around Latin text
@@ -346,12 +349,25 @@ function connectWebsocket() {
     const adkEvent = typeof raw === 'string' ? JSON.parse(raw) : raw;
     console.log("[AGENT TO CLIENT] ", adkEvent);
 
-    // Handle server-only message: screen intent classification result
-    if (adkEvent.type === 'screen_intent_result') {
-      if (adkEvent.needScreen && screenStream && pendingScreenTranscript != null) {
-        captureAndSendScreen(pendingScreenTranscript);
+    // Handle screen query classification result
+    if (adkEvent.type === 'screen_query_resolved') {
+      handleScreenQueryResolved(adkEvent);
+      return;
+    }
+
+    // Buffer events while waiting for screen classification
+    if (awaitingScreenQuery) {
+      screenQueryEventBuffer.push(raw);
+      return;
+    }
+
+    // Discard stale events from the hallucinated response until the
+    // model's interrupted/turnComplete signal arrives
+    if (screenQueryDiscarding) {
+      if (adkEvent.interrupted === true || adkEvent.turnComplete === true) {
+        screenQueryDiscarding = false;
+        clearTimeout(screenDiscardTimer);
       }
-      pendingScreenTranscript = null;
       return;
     }
 
@@ -591,10 +607,10 @@ function connectWebsocket() {
           currentInputTranscriptionId = null;
           currentInputTranscriptionElement = null;
           inputTranscriptionFinished = true; // Prevent duplicate bubbles from late events
-          // If Share Screen is active, ask server to classify whether user wants to show screen
+          // If Share Screen is active, capture screenshot immediately and ask
+          // the server to classify + inject visual context in one round-trip
           if (screenStream && websocket && websocket.readyState === WebSocket.OPEN) {
-            pendingScreenTranscript = cleanCJKSpaces(transcriptionText);
-            websocket.send(JSON.stringify({ type: 'classify_screen_intent', text: pendingScreenTranscript }));
+            captureScreenAndQuery(cleanCJKSpaces(transcriptionText));
           }
         }
 
@@ -862,14 +878,20 @@ function stopShareScreen() {
   screenCaptureVideo.srcObject = null;
   shareScreenButton.style.display = 'inline-block';
   stopShareScreenButton.style.display = 'none';
-  pendingScreenTranscript = null;
+  awaitingScreenQuery = false;
+  screenQueryEventBuffer = [];
+  screenQueryDiscarding = false;
+  clearTimeout(screenDiscardTimer);
 }
 
-function captureAndSendScreen(transcript) {
+function captureScreenAndQuery(transcript) {
   if (!screenStream || !screenCaptureVideo.videoWidth) {
     return;
   }
   try {
+    awaitingScreenQuery = true;
+    screenQueryEventBuffer = [];
+
     const canvas = document.createElement('canvas');
     canvas.width = screenCaptureVideo.videoWidth;
     canvas.height = screenCaptureVideo.videoHeight;
@@ -881,19 +903,70 @@ function captureAndSendScreen(transcript) {
         const base64data = reader.result.split(',')[1];
         if (websocket && websocket.readyState === WebSocket.OPEN) {
           websocket.send(JSON.stringify({
-            type: 'screen_capture',
+            type: 'screen_query',
             data: base64data,
             mimeType: 'image/jpeg',
             text: transcript || ''
           }));
-          console.log("[CLIENT TO AGENT] Sent screen capture with transcript");
+          console.log("[CLIENT TO AGENT] Sent screen query with screenshot");
+          addConsoleEntry('outgoing', 'Screen query: ' + (transcript || '').substring(0, 60), {
+            hasScreenshot: true,
+            transcript: transcript
+          }, '📸', 'system');
         }
       };
       reader.readAsDataURL(blob);
     }, 'image/jpeg', 0.85);
   } catch (error) {
-    console.error('Error capturing screen:', error);
-    addSystemMessage(`Failed to capture screen: ${error.message}`);
+    console.error('Error in captureScreenAndQuery:', error);
+    awaitingScreenQuery = false;
+  }
+}
+
+function handleScreenQueryResolved(adkEvent) {
+  const wasAwaiting = awaitingScreenQuery;
+  awaitingScreenQuery = false;
+
+  if (!wasAwaiting) return;
+
+  if (!adkEvent.needed) {
+    // Screen was NOT needed — replay all buffered events as-is
+    const buffered = [...screenQueryEventBuffer];
+    screenQueryEventBuffer = [];
+    addConsoleEntry('incoming', 'Screen not needed \u2014 replaying ' + buffered.length + ' buffered events', null, '📸', 'system');
+    buffered.forEach(rawData => {
+      websocket.onmessage({ data: rawData });
+    });
+  } else {
+    // Screen WAS needed — the server already interrupted the model and sent
+    // the screenshot+transcript.  Discard the hallucinated response buffer.
+    screenQueryEventBuffer = [];
+
+    if (audioPlayerNode) {
+      audioPlayerNode.port.postMessage({ command: "endOfAudio" });
+    }
+
+    // Remove any partial hallucinated UI
+    if (currentBubbleElement) {
+      currentBubbleElement.remove();
+      currentMessageId = null;
+      currentBubbleElement = null;
+    }
+    if (currentOutputTranscriptionElement) {
+      currentOutputTranscriptionElement.remove();
+      currentOutputTranscriptionId = null;
+      currentOutputTranscriptionElement = null;
+    }
+    hasOutputTranscriptionInTurn = false;
+
+    // Keep discarding stale in-flight events until the interrupted/turnComplete
+    // signal arrives (or a safety timeout fires).
+    screenQueryDiscarding = true;
+    screenDiscardTimer = setTimeout(() => {
+      screenQueryDiscarding = false;
+    }, 3000);
+
+    addConsoleEntry('incoming', 'Screen needed \u2014 discarded hallucinated response, awaiting visual answer', null, '📸', 'system');
   }
 }
 

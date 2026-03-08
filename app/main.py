@@ -33,7 +33,7 @@ from google.genai.errors import APIError
 
 # pylint: disable=wrong-import-position
 from math_tutor_agent.agent import agent  # noqa: E402
-from math_tutor_agent.tools import capture_visual_context, cleanup_visual_context  # noqa: E402
+from math_tutor_agent.tools import capture_visual_context, cleanup_visual_context  # noqa: E402, F401
 
 # Configure logging
 logging.basicConfig(
@@ -242,63 +242,77 @@ async def websocket_endpoint(
                     )
                     live_request_queue.send_content(content)
 
-                # Classify whether user wants assistant to see their screen
-                elif json_message.get("type") == "classify_screen_intent":
+                # Screen query: classify intent, and if screen is needed
+                # send screenshot + transcript as Content to interrupt
+                # any hallucinated response and get a visually-grounded one.
+                elif json_message.get("type") == "screen_query":
+                    logger.debug("Received screen_query")
                     user_text = json_message.get("text", "") or ""
+                    screenshot_b64 = json_message.get("data", "")
+                    mime_type = json_message.get("mimeType", "image/jpeg")
 
-                    def _classify():
-                        client = genai.Client()
-                        response = client.models.generate_content(
-                            model="gemini-2.0-flash",
-                            contents=SCREEN_INTENT_CLASSIFY_PROMPT + user_text,
+                    need_screen = False
+                    try:
+                        def _classify():
+                            client = genai.Client()
+                            response = client.models.generate_content(
+                                model="gemini-2.0-flash-lite",
+                                contents=SCREEN_INTENT_CLASSIFY_PROMPT + user_text,
+                            )
+                            if response.text:
+                                raw = response.text.strip().upper()
+                                return "YES" in raw
+                            return False
+
+                        need_screen = await asyncio.to_thread(_classify)
+                    except Exception as e:
+                        logger.error(
+                            "Screen intent classification failed, "
+                            "defaulting to screen needed: %s",
+                            e,
+                            exc_info=True,
                         )
-                        if response.text:
-                            raw = response.text.strip().upper()
-                            return "YES" in raw
-                        return False
+                        need_screen = True
 
-                    need_screen = await asyncio.to_thread(_classify)
+                    if need_screen and screenshot_b64:
+                        screenshot_bytes = base64.b64decode(screenshot_b64)
+                        parts = []
+                        if user_text:
+                            parts.append(
+                                types.Part(
+                                    text=(
+                                        "The user is sharing their screen and "
+                                        f'said: "{user_text}"\n'
+                                        "Here is a screenshot of their current "
+                                        "screen. Look at it carefully and respond "
+                                        "to their question based on what you see."
+                                    )
+                                )
+                            )
+                        parts.append(
+                            types.Part(
+                                inline_data=types.Blob(
+                                    mime_type=mime_type,
+                                    data=screenshot_bytes,
+                                )
+                            )
+                        )
+                        content = types.Content(role="user", parts=parts)
+                        live_request_queue.send_content(content)
+                        logger.info(
+                            "Sent screen query to model: %d bytes screenshot, "
+                            "transcript: %s",
+                            len(screenshot_bytes),
+                            user_text[:100],
+                        )
+
                     await websocket.send_text(
                         json.dumps(
-                            {"type": "screen_intent_result", "needScreen": need_screen}
+                            {
+                                "type": "screen_query_resolved",
+                                "needed": need_screen,
+                            }
                         )
-                    )
-
-                # Screen capture: image + transcript to attach to LLM input
-                elif json_message.get("type") == "screen_capture":
-                    logger.debug("Received screen_capture")
-                    screenshot_b64 = json_message.get("data", "")
-                    transcript = json_message.get("text", "") or ""
-                    mime_type = json_message.get("mimeType", "image/jpeg")
-                    
-                    if not screenshot_b64:
-                        logger.warning("Received screen_capture with empty data")
-                        continue
-                    
-                    screenshot_bytes = base64.b64decode(screenshot_b64)
-                    logger.debug(
-                        f"Decoded screen capture: {len(screenshot_bytes)} bytes, "
-                        f"mime_type: {mime_type}"
-                    )
-                    
-                    # Send transcript first if provided (as text content)
-                    if transcript:
-                        logger.debug(f"Sending screen capture transcript: {transcript}")
-                        content = types.Content(
-                            parts=[types.Part(text=transcript)]
-                        )
-                        live_request_queue.send_content(content)
-                    
-                    # Send image blob via send_realtime (works better for live streaming)
-                    logger.debug(
-                        f"Sending screen capture image blob: {len(screenshot_bytes)} bytes"
-                    )
-                    image_blob = types.Blob(mime_type=mime_type, data=screenshot_bytes)
-                    live_request_queue.send_realtime(image_blob)
-                    
-                    logger.info(
-                        f"Successfully sent screen capture to model: "
-                        f"{len(screenshot_bytes)} bytes, transcript: {bool(transcript)}"
                     )
 
                 # Handle image data (legacy / direct image send)

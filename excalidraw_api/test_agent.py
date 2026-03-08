@@ -100,6 +100,13 @@ BATCH_GAP = 50
 TEXT_CHAR_WIDTH = 10
 TEXT_LINE_HEIGHT = 28
 MIN_GAP = 8
+# Batches with min_x >= this are treated as "right column" (e.g. code) and placed at top-right.
+RIGHT_COLUMN_X_THRESHOLD = 350
+RIGHT_COLUMN_TOP_Y = 20
+# Gap between left-half content and code block so they don't overlap.
+LEFT_RIGHT_GAP = 20
+# Excalidraw fontFamily: 1=Excalifont(hand-drawn), 2=Nunito, 3=Code (non-handwritten)
+EXCALIDRAW_FONT_CODE = 3
 
 
 def _estimate_size(el: dict) -> tuple[float, float]:
@@ -154,26 +161,60 @@ def _fix_overlaps(elements: list[dict]):
                 b["y"] = needed_y
 
 
-def _apply_batch_offset(elements: list[dict], cursor_y: int) -> int:
-    """Normalize, fix overlaps, offset batch below previous content. Returns new cursor_y."""
+def _apply_batch_offset(
+    elements: list[dict], cursor_y: int, left_half_max_right: list[float] | None = None
+) -> int:
+    """Normalize, fix overlaps, offset batch. Right-side batches go to top-right; others stack left below.
+    If left_half_max_right is provided, we track the right edge of left-column content and place
+    right-column (code) batches so their x starts at max(left half right edge + gap, threshold).
+    Returns new cursor_y."""
     dicts = [el for el in elements if isinstance(el, dict)]
     if not dicts:
         return cursor_y
 
-    # 1. Normalize: shift so topmost element starts at y=0
+    min_x = min(el.get("x", 0) for el in dicts)
     min_y = min(el.get("y", 0) for el in dicts)
+
+    # Right-column content (e.g. code at x=400): place at top-right, use code font (not handwritten)
+    if min_x >= RIGHT_COLUMN_X_THRESHOLD:
+        # Start code at max(left half right edge + gap, threshold) so it never overwrites left content
+        start_x = RIGHT_COLUMN_X_THRESHOLD
+        if left_half_max_right is not None and left_half_max_right:
+            start_x = max(start_x, left_half_max_right[0] + LEFT_RIGHT_GAP)
+        if min_x < start_x:
+            delta = start_x - min_x
+            for el in dicts:
+                el["x"] = el.get("x", 0) + delta
+        for el in dicts:
+            el["y"] = el.get("y", 0) - min_y + RIGHT_COLUMN_TOP_Y
+            if el.get("type") == "text":
+                el["fontFamily"] = EXCALIDRAW_FONT_CODE
+        return cursor_y  # left-column cursor unchanged
+
+    # 1. Left-align: shift so leftmost element is at x=0 (explanation on the left)
+    if min_x != 0:
+        for el in dicts:
+            el["x"] = el.get("x", 0) - min_x
+    # 2. Normalize y: topmost element at y=0
     if min_y != 0:
         for el in dicts:
             el["y"] = el.get("y", 0) - min_y
 
-    # 2. Fix intra-batch overlaps
+    # 3. Fix intra-batch overlaps
     _fix_overlaps(dicts)
 
-    # 3. Offset entire batch below previous content
+    # 4. Offset entire batch below previous left-column content
     for el in dicts:
         el["y"] = el.get("y", 0) + cursor_y
 
-    # 4. Compute new cursor_y from bounding box (with text height estimation)
+    # 4b. Track right edge of left half so code block can start after it
+    if left_half_max_right is not None:
+        batch_right = max(
+            el.get("x", 0) + _estimate_size(el)[0] for el in dicts
+        )
+        left_half_max_right[0] = max(left_half_max_right[0], batch_right)
+
+    # 5. Advance cursor_y from bounding box (with text height estimation)
     max_bottom = max(
         el.get("y", 0) + _estimate_size(el)[1]
         for el in dicts
@@ -244,14 +285,20 @@ ELEMENT TYPES:
 - arrow: like line but with arrowhead. For pointers, traversal direction.
 - ellipse, diamond: alternative node shapes.
 
+CANVAS LAYOUT — TWO HALVES:
+- LEFT half (x from 0 to 380): explanation, diagrams, steps, complexity. All teaching content goes here.
+- RIGHT half (x from 400 onward): Python Leetcode-style code. Do NOT add anything here in your first response.
+- You must complete the ENTIRE explanation on the left first. When the explanation is done, reply with a short text message only (e.g. "Explanation complete.") and do not call add_elements again. You will then be prompted to add the Python code on the right.
+
 LAYOUT RULES — FOLLOW EXACTLY:
 1. Each add_elements call is a SELF-CONTAINED section. Start at y=0. Batches auto-stack vertically.
 2. NEVER reference positions from earlier add_elements calls. You CANNOT modify or add to previously drawn content. Draw each section COMPLETELY in one call.
-3. Use x for horizontal arrangement, y for vertical arrangement within the batch.
-4. Text labels inside shapes: place text at the center of the shape (e.g. shape at x=0,y=0,w=50,h=40 → text at x=12,y=8).
-5. Spacing guide: text lines 35px apart; shape rows with labels below need ~50px per row; side-by-side shapes use width+5 for x spacing.
+3. For the LEFT half (explanation): use x in [0, 380]. Use y for vertical arrangement within the batch.
+4. For the RIGHT half (code): use x >= 400. You will be asked to add code only after the explanation is complete.
+5. Text labels inside shapes: place text at the center of the shape (e.g. shape at x=0,y=0,w=50,h=40 → text at x=12,y=8).
+6. Spacing guide: text lines 35px apart; shape rows with labels below need ~50px per row; side-by-side shapes use width+5 for x spacing.
 
-EXAMPLE — array with values and indices (one complete batch):
+EXAMPLE — array with values and indices on LEFT (one complete batch, x ≤ 380):
   {{"type":"text","x":0,"y":0,"text":"nums = [2, 7, 11, 15], target = 9"}}
   {{"type":"rectangle","x":0,"y":40,"width":50,"height":40}}
   {{"type":"rectangle","x":55,"y":40,"width":50,"height":40}}
@@ -266,11 +313,14 @@ EXAMPLE — array with values and indices (one complete batch):
   {{"type":"text","x":118,"y":88,"text":"2"}}
   {{"type":"text","x":175,"y":88,"text":"3"}}
 
-TEACHING FLOW (use one add_elements call per step):
+TEACHING FLOW — LEFT HALF ONLY (use one add_elements call per step; keep all x ≤ 380):
 1. Title + problem restatement + input array/structure diagram (all in one batch).
 2. Algorithm explanation: text lines describing the approach + any supporting diagram (hash map table, pointers, etc.) — all in one batch.
 3. Step-by-step walkthrough: show iteration state with text (e.g. "Step 1: i=0, val=2, complement=7, map={{}}. Add {{2:0}}").
 4. Final answer + complexity: text with result and O(n) analysis.
+5. When done, reply with text only (e.g. "Explanation complete.") and stop calling tools. You will then be asked to add the Python code on the right.
+
+CODE PHASE (only when prompted): When asked to add the Python code, use add_elements with x >= 400. Use text elements for the Leetcode-style solution (e.g. "class Solution:", "def twoSum(self, nums: List[int], target: int) -> List[int]:", code lines). One line of code per text element, or a single multi-line text. Start at y=0 for the code block; it will be stacked with existing content.
 
 Keep it clean: no random shapes, no orphaned labels, no partial diagrams.
 """
@@ -287,6 +337,8 @@ def run_agent(problem: str) -> None:
 
     # Cursor-based layout: [0] so we can mutate inside loop without UnboundLocalError
     cursor_y = [0]
+    # Right edge of left-half content (max x+width); code block x starts at max(this + gap, threshold)
+    left_half_max_right = [0.0]
 
     logger.info("Starting agent (model=%s, problem_len=%d)", MODEL_ID, len(problem))
     logger.debug("Full user message (first 500 chars): %s...", user_message[:500])
@@ -317,6 +369,7 @@ def run_agent(problem: str) -> None:
     turn = 0
     tool_called = False
     retried_empty = False
+    code_phase_requested = False  # After explanation done, we ask for Python code on right half
     while True:
         turn += 1
         logger.info("Processing model response (turn=%d)...", turn)
@@ -378,7 +431,9 @@ def run_agent(problem: str) -> None:
 
                 if fn == "add_elements":
                     elements = args.get("elements") or []
-                    cursor_y[0] = _apply_batch_offset(elements, cursor_y[0])
+                    cursor_y[0] = _apply_batch_offset(
+                        elements, cursor_y[0], left_half_max_right
+                    )
 
                 result = run_tool(fn, args)
                 logger.info("Tool result success=%s", result.get("success"))
@@ -415,7 +470,31 @@ def run_agent(problem: str) -> None:
 
             continue
 
-        # No tools → finished
+        # No tools this turn: either explanation just finished or code phase finished
+        history.append(content)
+        if not code_phase_requested:
+            code_phase_requested = True
+            code_prompt = (
+                "Explanation received. Now add the Python Leetcode-style solution on the RIGHT half of the canvas. "
+                "Use add_elements with x >= 400 for all code elements. "
+                "Include the solution (e.g. class Solution, def method with proper signature, and the implementation). "
+                "Use one text element per line of code, or a single multi-line text. Start the code block at y=0 (it will be stacked)."
+            )
+            history.append(
+                types.Content(role="user", parts=[types.Part.from_text(text=code_prompt)])
+            )
+            logger.info("Requesting Python code on right half of canvas...")
+            response = client.models.generate_content(
+                model=MODEL_ID,
+                contents=history,
+                config=config,
+            )
+            if not response.candidates:
+                logger.error("No response when requesting code phase.")
+                break
+            continue
+
+        # Code phase already done → finished
         logger.info("Agent finished (turns=%d)", turn)
         break
 

@@ -55,6 +55,8 @@ class ElementSkeleton(BaseModel):
     strokeStyle: str | None = None
     fillStyle: str | None = None
     roundness: dict | None = None  # e.g. {"type": 3} for round rect
+    # Text-only: Excalidraw fontFamily 1=Excalifont(hand), 2=Nunito, 3=Code
+    fontFamily: int | None = None
 
 
 class AddElementsBody(BaseModel):

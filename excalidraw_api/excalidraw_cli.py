@@ -14,10 +14,10 @@ Usage:
 Server must be running: uvicorn excalidraw_api.server:app --reload --port 8050
 
 LLM integration:
-  - EXCALIDRAW_FUNCTION_DECLARATIONS: OpenAI-style tool definitions to send to the model.
-  - execute_excalidraw_function(name, arguments, base): run a declared function and return result.
-  Flow: send user prompt + get_excalidraw_tools() → LLM may return a function_call → call
-  execute_excalidraw_function → send result back to LLM for a final user-friendly response.
+  - EXCALIDRAW_API_DECLARATION: Plain-text summary of GET/POST/DELETE + JSON. Send with your prompt.
+  - get_excalidraw_tools(): Optional OpenAI-style tools (same 4 actions, minimal schema) for tool-calling APIs.
+  - execute_excalidraw_function(name, arguments, base): Run the chosen action; returns {success, result/error}.
+  - execute_excalidraw_request(method, path, body, base): Run a raw HTTP request (if LLM outputs method+path+body).
 """
 
 import argparse
@@ -31,61 +31,61 @@ DEFAULT_BASE = "http://127.0.0.1:8050"
 
 
 # ---------------------------------------------------------------------------
-# LLM function declarations (OpenAI-style). Send these to the model so it can
-# choose to call Excalidraw APIs. The model returns structured JSON; your app
-# must execute the function and send the result back for a final response.
+# REST-style API declaration: send this with your prompt so the LLM understands
+# the API as simple GET/POST/DELETE + JSON. Easier to read than function schemas.
+# ---------------------------------------------------------------------------
+
+EXCALIDRAW_API_DECLARATION = """
+Excalidraw canvas API (JSON over HTTP). Base URL: {base}
+
+1) GET /api/scene
+   Returns: {{ "elements": [ {{ "id", "type", "x", "y", "width?", "height?", "text?" }}, ... ] }}
+
+2) POST /api/elements
+   Body: {{ "elements": [ {{ "type", "x", "y", "width?", "height?", "text?" }}, ... ] }}
+   type: "rectangle" | "ellipse" | "diamond" | "text" | "arrow" | "line"
+   Returns: {{ "added": [...], "elements": [...] }}
+
+3) DELETE /api/elements/{{element_id}}
+   Returns: {{ "ok": true, "elements": [...] }} or {{ "ok": false, "error": "..." }}
+
+4) POST /api/scene
+   Body: {{ "elements": [ ... ] }}
+   Replaces the whole canvas. Returns: {{ "ok": true, "elements": [...] }}
+""".strip()
+
+
+def get_excalidraw_api_declaration(base: str = DEFAULT_BASE) -> str:
+    """Return the REST-style API declaration to send with your prompt (with base URL filled in)."""
+    return EXCALIDRAW_API_DECLARATION.format(base=base.rstrip("/"))
+
+
+# ---------------------------------------------------------------------------
+# Optional: OpenAI-style tool definitions (minimal). Use if your LLM API expects
+# tools with name + parameters. Names match the 4 actions for easy execution.
 # ---------------------------------------------------------------------------
 
 EXCALIDRAW_FUNCTION_DECLARATIONS = [
     {
         "type": "function",
         "function": {
-            "name": "excalidraw_get_scene",
-            "description": (
-                "Get the current Excalidraw canvas scene (all elements). "
-                "Use this to see what is on the canvas, list elements and their ids, "
-                "or before adding/deleting elements. Returns a list of elements with id, type, x, y, width, height, text."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {},
-                "required": [],
-            },
+            "name": "get_scene",
+            "description": "GET /api/scene — returns current canvas elements (id, type, x, y, width, height, text).",
+            "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
     {
         "type": "function",
         "function": {
-            "name": "excalidraw_add_elements",
-            "description": (
-                "Add one or more elements (shapes or text) to the Excalidraw canvas. "
-                "Elements are placed at the given x,y positions. The canvas updates live for anyone viewing it. "
-                "Returns the added elements with their assigned ids."
-            ),
+            "name": "add_elements",
+            "description": "POST /api/elements — add shapes or text. Body: {\"elements\": [{\"type\", \"x\", \"y\", \"width?\", \"height?\", \"text?\"}]}. type: rectangle | ellipse | diamond | text | arrow | line.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "elements": {
                         "type": "array",
-                        "description": "List of elements to add. Each needs type, x, y; optional width, height, text (for text), and optional styling.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "type": {
-                                    "type": "string",
-                                    "enum": ["rectangle", "ellipse", "diamond", "text", "arrow", "line"],
-                                    "description": "Kind of element: rectangle, ellipse, diamond, text, arrow, or line.",
-                                },
-                                "x": {"type": "number", "description": "X position on the canvas."},
-                                "y": {"type": "number", "description": "Y position on the canvas."},
-                                "width": {"type": "number", "description": "Width of the element (optional for text)."},
-                                "height": {"type": "number", "description": "Height of the element."},
-                                "text": {"type": "string", "description": "Text content when type is 'text'."},
-                                "strokeColor": {"type": "string", "description": "Stroke color (optional)."},
-                                "backgroundColor": {"type": "string", "description": "Background/fill color (optional)."},
-                            },
-                            "required": ["type", "x", "y"],
-                        },
+                        "description": "Array of {type, x, y} plus optional width, height, text.",
+                        "items": {"type": "object"},
                     },
                 },
                 "required": ["elements"],
@@ -95,19 +95,11 @@ EXCALIDRAW_FUNCTION_DECLARATIONS = [
     {
         "type": "function",
         "function": {
-            "name": "excalidraw_delete_element",
-            "description": (
-                "Delete a single element from the Excalidraw canvas by its id. "
-                "Use excalidraw_get_scene first to get element ids."
-            ),
+            "name": "delete_element",
+            "description": "DELETE /api/elements/{element_id} — remove one element. Get ids from get_scene.",
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "element_id": {
-                        "type": "string",
-                        "description": "The id of the element to delete (from get_scene).",
-                    },
-                },
+                "properties": {"element_id": {"type": "string", "description": "Element id from get_scene."}},
                 "required": ["element_id"],
             },
         },
@@ -115,37 +107,11 @@ EXCALIDRAW_FUNCTION_DECLARATIONS = [
     {
         "type": "function",
         "function": {
-            "name": "excalidraw_set_scene",
-            "description": (
-                "Replace the entire Excalidraw canvas with a new list of elements. "
-                "Use when you need to set or reset the whole scene (e.g. load a diagram). "
-                "Existing elements are removed. Pass the full elements array from a previous get_scene if you only want to modify a subset (get_scene, edit in code, then set_scene)."
-            ),
+            "name": "set_scene",
+            "description": "POST /api/scene — replace entire canvas. Body: {\"elements\": [...]}.",
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "elements": {
-                        "type": "array",
-                        "description": "Full list of elements that will become the new canvas. Each element is an object with at least type, x, y; optional id, width, height, text, and styling.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "id": {"type": "string", "description": "Optional; server can generate if omitted."},
-                                "type": {
-                                    "type": "string",
-                                    "enum": ["rectangle", "ellipse", "diamond", "text", "arrow", "line"],
-                                    "description": "Kind of element.",
-                                },
-                                "x": {"type": "number", "description": "X position."},
-                                "y": {"type": "number", "description": "Y position."},
-                                "width": {"type": "number", "description": "Width."},
-                                "height": {"type": "number", "description": "Height."},
-                                "text": {"type": "string", "description": "Text content for type 'text'."},
-                            },
-                            "required": ["type", "x", "y"],
-                        },
-                    },
-                },
+                "properties": {"elements": {"type": "array", "description": "Full list of elements.", "items": {"type": "object"}}},
                 "required": ["elements"],
             },
         },
@@ -154,8 +120,24 @@ EXCALIDRAW_FUNCTION_DECLARATIONS = [
 
 
 def get_excalidraw_tools():
-    """Return the list of Excalidraw function declarations for the LLM (OpenAI tools format)."""
+    """Return minimal tool definitions for LLM tool-calling (OpenAI format)."""
     return list(EXCALIDRAW_FUNCTION_DECLARATIONS)
+
+
+def execute_excalidraw_request(
+    method: str,
+    path: str,
+    body: Optional[dict] = None,
+    base: str = DEFAULT_BASE,
+) -> dict[str, Any]:
+    """
+    Run one HTTP request to the Excalidraw API. Use when the LLM outputs method + path + body.
+    Returns {"success": True, "result": ...} or {"success": False, "error": "..."}.
+    """
+    out, err = _request_no_exit(method.upper(), path, body=body, base=base)
+    if err:
+        return {"success": False, "error": err}
+    return {"success": True, "result": out}
 
 
 def execute_excalidraw_function(
@@ -164,21 +146,19 @@ def execute_excalidraw_function(
     base: str = DEFAULT_BASE,
 ) -> dict[str, Any]:
     """
-    Execute an Excalidraw API function by name with the given arguments.
-    Use this when the LLM returns a function_call: extract name and args, call this,
-    then send the returned dict back to the LLM for a final user-friendly response.
-
-    Returns a dict with at least "success" (bool) and "result" or "error".
+    Execute an Excalidraw action by name (get_scene, add_elements, delete_element, set_scene).
+    Use when the LLM returns a tool_call: pass tool name and arguments, then send the returned
+    dict back to the LLM for a final user-friendly response.
     """
     args = arguments if isinstance(arguments, dict) else (json.loads(arguments) if isinstance(arguments, str) else {})
     try:
-        if name == "excalidraw_get_scene":
+        if name == "get_scene":
             out, err = _request_no_exit("GET", "/api/scene", base=base)
             if err:
                 return {"success": False, "error": err}
             return {"success": True, "result": out, "elements": out.get("elements", [])}
 
-        if name == "excalidraw_add_elements":
+        if name == "add_elements":
             elements = args.get("elements", [])
             if not elements:
                 return {"success": False, "error": "elements array is required and must not be empty"}
@@ -187,7 +167,7 @@ def execute_excalidraw_function(
                 return {"success": False, "error": err}
             return {"success": True, "result": out, "added": out.get("added", [])}
 
-        if name == "excalidraw_delete_element":
+        if name == "delete_element":
             element_id = args.get("element_id") or args.get("elementId")
             if not element_id:
                 return {"success": False, "error": "element_id is required"}
@@ -198,7 +178,7 @@ def execute_excalidraw_function(
                 return {"success": True, "result": out, "deleted_id": element_id}
             return {"success": False, "error": out.get("error", "Delete failed"), "result": out}
 
-        if name == "excalidraw_set_scene":
+        if name == "set_scene":
             elements = args.get("elements", [])
             if not isinstance(elements, list):
                 return {"success": False, "error": "elements must be an array"}
@@ -209,7 +189,7 @@ def execute_excalidraw_function(
                 return {"success": True, "result": out, "elements": out.get("elements", [])}
             return {"success": False, "error": out.get("error", "Set scene failed"), "result": out}
 
-        return {"success": False, "error": f"Unknown function: {name!r}"}
+        return {"success": False, "error": f"Unknown action: {name!r}. Use get_scene, add_elements, delete_element, set_scene."}
     except Exception as e:
         return {"success": False, "error": str(e)}
 

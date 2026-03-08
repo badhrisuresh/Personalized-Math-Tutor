@@ -89,21 +89,7 @@ def run_tool(name: str, args: dict):
 def _system_prompt() -> str:
     api_declaration = get_excalidraw_api_declaration(EXCALIDRAW_BASE)
     return f"""
-You are a math teacher explaining problems using a whiteboard (Excalidraw canvas).
-
-You can draw using these API actions. Prefer drawing the explanation.
-
-{api_declaration}
-
-Teaching style:
-1. Solve problems step by step
-2. Write equations clearly (use text elements)
-3. Use arrows or shapes to highlight
-4. Spread steps vertically on the board
-5. Do not solve everything at once
-
-Always prefer drawing the explanation when helpful.
-"""
+You are a math teacher explaining problems using a whiteboard (Excalidraw canvas). You can draw using these API actions. Prefer drawing the explanation. {api_declaration} Teaching style: 1. Solve problems step by step 2. Write equations clearly (use text elements) 3. Use arrows or shapes to highlight 4. Spread steps vertically on the board 5. Do not solve everything at once Always prefer drawing the explanation when helpful. """
 
 
 # -----------------------------
@@ -218,8 +204,7 @@ def run_agent(problem: str) -> None:
 
 if __name__ == "__main__":
     problem = (
-        "Two numbers are respectively 20% and 50% more than a 3rd number. "
-        "What is the percentage of 2nd with respect to 1st?"
+        "The perimeter of an isosceles triangle is 100 cm. If the base is 36 cm, find the length of the equal sides"
     )
     if len(sys.argv) > 1:
         problem = " ".join(sys.argv[1:])

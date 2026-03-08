@@ -86,6 +86,100 @@ def run_tool(name: str, args: dict):
 # Max size for function response sent back to the model (avoids MALFORMED_FUNCTION_CALL on large payloads)
 _MAX_FUNCTION_RESPONSE_CHARS = 8_000
 
+# ---------------------------------------------------------------------------
+# Auto-layout engine
+# ---------------------------------------------------------------------------
+# Each add_elements call is a "batch". We:
+#   1. Normalize the batch so min-y = 0 (model may use absolute coords by mistake)
+#   2. Estimate rendered size for text elements (Excalidraw doesn't echo them back)
+#   3. Detect & fix intra-batch overlaps (push overlapping elements apart)
+#   4. Offset the whole batch below the previous batch
+# The model's relative x-positioning is preserved (e.g. array cells side-by-side).
+
+BATCH_GAP = 50
+TEXT_CHAR_WIDTH = 10
+TEXT_LINE_HEIGHT = 28
+MIN_GAP = 8
+
+
+def _estimate_size(el: dict) -> tuple[float, float]:
+    """Estimate (width, height) for an element, including text."""
+    if el.get("type") == "text":
+        text = el.get("text", "")
+        lines = text.count("\n") + 1
+        w = el.get("width") or max(len(text) * TEXT_CHAR_WIDTH, 20)
+        h = el.get("height") or (lines * TEXT_LINE_HEIGHT)
+        return (w, h)
+    w = abs(el.get("width", 0)) or 0
+    h = abs(el.get("height", 0)) or 0
+    return (w, h)
+
+
+def _rects_overlap(ax, ay, aw, ah, bx, by, bw, bh) -> bool:
+    """True if two axis-aligned rectangles overlap (share interior area)."""
+    return ax < bx + bw and ax + aw > bx and ay < by + bh and ay + ah > by
+
+
+def _fix_overlaps(elements: list[dict]):
+    """Push elements apart vertically if their bounding boxes overlap.
+    Skips text-inside-shape (small text whose center is within a shape)."""
+    els = sorted(elements, key=lambda e: (e.get("y", 0), e.get("x", 0)))
+    for i in range(len(els)):
+        for j in range(i + 1, len(els)):
+            a, b = els[i], els[j]
+            aw, ah = _estimate_size(a)
+            bw, bh = _estimate_size(b)
+            ax, ay = a.get("x", 0), a.get("y", 0)
+            bx, by = b.get("x", 0), b.get("y", 0)
+
+            # Skip if no horizontal overlap (side-by-side is fine)
+            if ax + aw <= bx or bx + bw <= ax:
+                continue
+
+            # Skip text-inside-shape: if one is text and the other is a shape,
+            # and the text center falls inside the shape bounds, don't separate.
+            if a.get("type") == "text" != b.get("type") or b.get("type") == "text" != a.get("type"):
+                txt, shp = (a, b) if a.get("type") == "text" else (b, a)
+                tw, th = _estimate_size(txt)
+                tx_center = txt.get("x", 0) + tw / 2
+                ty_center = txt.get("y", 0) + th / 2
+                sw, sh = _estimate_size(shp)
+                sx, sy = shp.get("x", 0), shp.get("y", 0)
+                if sx <= tx_center <= sx + sw and sy <= ty_center <= sy + sh:
+                    continue
+
+            # Push b down if overlapping
+            needed_y = ay + ah + MIN_GAP
+            if by < needed_y:
+                b["y"] = needed_y
+
+
+def _apply_batch_offset(elements: list[dict], cursor_y: int) -> int:
+    """Normalize, fix overlaps, offset batch below previous content. Returns new cursor_y."""
+    dicts = [el for el in elements if isinstance(el, dict)]
+    if not dicts:
+        return cursor_y
+
+    # 1. Normalize: shift so topmost element starts at y=0
+    min_y = min(el.get("y", 0) for el in dicts)
+    if min_y != 0:
+        for el in dicts:
+            el["y"] = el.get("y", 0) - min_y
+
+    # 2. Fix intra-batch overlaps
+    _fix_overlaps(dicts)
+
+    # 3. Offset entire batch below previous content
+    for el in dicts:
+        el["y"] = el.get("y", 0) + cursor_y
+
+    # 4. Compute new cursor_y from bounding box (with text height estimation)
+    max_bottom = max(
+        el.get("y", 0) + _estimate_size(el)[1]
+        for el in dicts
+    )
+    return int(max_bottom) + BATCH_GAP
+
 
 def _to_json_safe(val):
     """Coerce to JSON-serializable types (Gemini can reject non-primitive values)."""
@@ -131,70 +225,6 @@ def _prepare_function_response_for_model(result: dict, tool_name: str) -> dict:
     return payload
 
 
-def _scene_summary_for_model(elements: list[dict]) -> str:
-    """Build a short, human-readable summary of the canvas so the model can verify layout without parsing JSON.
-    Includes bounding box, line segments as 'from (x,y) to (x',y')', text labels, and suggested placement.
-    """
-    if not elements:
-        return "Scene is empty. You may place elements anywhere (e.g. start at (100, 100))."
-    lines = []
-    texts = []
-    others = []
-    for el in elements[:40]:
-        if not isinstance(el, dict):
-            continue
-        ty = el.get("type")
-        x = el.get("x")
-        y = el.get("y")
-        w = el.get("width")
-        h = el.get("height")
-        if ty == "line" and x is not None and y is not None and w is not None and h is not None:
-            end_x, end_y = x + w, y + h
-            lines.append(f"  from ({int(x)},{int(y)}) to ({int(end_x)},{int(end_y)})")
-        elif ty == "text":
-            t = (el.get("text") or "")[:30]
-            if x is not None and y is not None:
-                texts.append(f"  \"{t}\" at ({int(x)},{int(y)})")
-            else:
-                texts.append(f"  \"{t}\"")
-        elif ty:
-            others.append(ty)
-    # Bounding box from all elements that have x,y
-    xs, ys = [], []
-    for el in elements:
-        if not isinstance(el, dict):
-            continue
-        x, y = el.get("x"), el.get("y")
-        if x is not None:
-            xs.append(x)
-        if y is not None:
-            ys.append(y)
-        w, h = el.get("width"), el.get("height")
-        if w is not None and x is not None:
-            xs.append(x + w)
-        if h is not None and y is not None:
-            ys.append(y + h)
-    x_min = min(xs) if xs else 0
-    x_max = max(xs) if xs else 0
-    y_min = min(ys) if ys else 0
-    y_max = max(ys) if ys else 0
-    suggest_y = int(y_max) + 80
-    suggest_x = int(x_max) + 80
-    out = [
-        f"Scene has {len(lines)} line(s), {len(texts)} text label(s), {len(others)} other(s).",
-        f"Bounding box: x=[{int(x_min)},{int(x_max)}], y=[{int(y_min)},{int(y_max)}].",
-        f"Suggested placement for new content: below y={suggest_y} or to the right of x={suggest_x}.",
-        "",
-        "Line segments (each must connect to others to form closed shapes):",
-    ]
-    out.extend(lines[:15] if lines else ["  (none)"])
-    out.append("")
-    out.append("Text labels:")
-    out.extend(texts[:15] if texts else ["  (none)"])
-    out.append("")
-    out.append("Use this to check: for any closed shape (triangle, quadrilateral, polygon), draw every side; segments must share endpoints to form a loop. No open figures or missing sides.")
-    return "\n".join(out)
-
 
 # -----------------------------
 # SYSTEM PROMPT
@@ -203,36 +233,46 @@ def _scene_summary_for_model(elements: list[dict]) -> str:
 def _system_prompt() -> str:
     api_declaration = get_excalidraw_api_declaration(EXCALIDRAW_BASE)
     return f"""
-You are an expert Data Structures and Algorithms (DSA) tutor helping students work through Leetcode-style coding problems. You teach on a whiteboard (Excalidraw canvas): you draw first (arrays, trees, graphs, state), then explain. Diagrams are essential for building intuition—use them for every problem.
+You are an expert Data Structures and Algorithms (DSA) tutor. You teach on a whiteboard (Excalidraw canvas).
 
 {api_declaration}
 
-Element types and how to use them:
-- line: segment from (x, y) to (x+width, y+height). Use for array boundaries, tree edges, graph edges, pointers.
-- arrow: like line but with arrowhead. Use for linked-list next pointers, traversal direction, "current" or "prev" pointers.
-- rectangle: use for array cells, tree nodes, graph nodes, hash buckets, stack frames. Draw one per element when illustrating indices or values.
-- ellipse, diamond: use for nodes in diagrams, or to highlight key nodes (e.g. current, pivot).
-- text: for indices (0, 1, 2...), values (e.g. 3, -1, "abc"), variable names (i, j, left, right), and short pseudocode or complexity (O(n), O(log n)).
+ELEMENT TYPES:
+- rectangle: array cells, tree/graph nodes, hash buckets, table cells. Set width & height.
+- text: labels, values, titles, explanations. Text renders ~10px per character wide, ~28px tall.
+- line: segment from (x,y) to (x+width, y+height). For edges, borders, underlines.
+- arrow: like line but with arrowhead. For pointers, traversal direction.
+- ellipse, diamond: alternative node shapes.
 
-MANDATORY—when to draw (do not skip):
-- Arrays / strings: draw a row of rectangles (cells), label indices below and values inside. Use arrows for "left", "right", "i", "j" pointers.
-- Linked lists: draw nodes (rectangle or ellipse) with one value per node; connect with arrows for "next". Label head, current, prev when relevant.
-- Trees (BST, binary, etc.): draw nodes as shapes; use lines or arrows for left/right children. Place root at top, children below; keep layout clear.
-- Graphs: draw nodes (rectangles/ellipses), edges as lines or arrows (directed/undirected). Label nodes (e.g. 0, 1, 2) and optionally edge weights.
-- Recursion / state: draw a small call stack or state table (e.g. "n=3 → n=2 → n=1") or a recursion tree.
-- Sliding window, two pointers, DP table: show the window or table with rectangles and labels; use text for recurrence or formula.
-- Any problem that benefits from visualization: draw the structure first, then add step-by-step explanation and complexity.
+LAYOUT RULES — FOLLOW EXACTLY:
+1. Each add_elements call is a SELF-CONTAINED section. Start at y=0. Batches auto-stack vertically.
+2. NEVER reference positions from earlier add_elements calls. You CANNOT modify or add to previously drawn content. Draw each section COMPLETELY in one call.
+3. Use x for horizontal arrangement, y for vertical arrangement within the batch.
+4. Text labels inside shapes: place text at the center of the shape (e.g. shape at x=0,y=0,w=50,h=40 → text at x=12,y=8).
+5. Spacing guide: text lines 35px apart; shape rows with labels below need ~50px per row; side-by-side shapes use width+5 for x spacing.
 
-Canvas discipline: Always call get_scene before add_elements or delete_element. Use the returned scene to place new elements in free space (below or to the right of existing content).
+EXAMPLE — array with values and indices (one complete batch):
+  {{"type":"text","x":0,"y":0,"text":"nums = [2, 7, 11, 15], target = 9"}}
+  {{"type":"rectangle","x":0,"y":40,"width":50,"height":40}}
+  {{"type":"rectangle","x":55,"y":40,"width":50,"height":40}}
+  {{"type":"rectangle","x":110,"y":40,"width":50,"height":40}}
+  {{"type":"rectangle","x":165,"y":40,"width":50,"height":40}}
+  {{"type":"text","x":15,"y":48,"text":"2"}}
+  {{"type":"text","x":70,"y":48,"text":"7"}}
+  {{"type":"text","x":118,"y":48,"text":"11"}}
+  {{"type":"text","x":175,"y":48,"text":"15"}}
+  {{"type":"text","x":15,"y":88,"text":"0"}}
+  {{"type":"text","x":70,"y":88,"text":"1"}}
+  {{"type":"text","x":118,"y":88,"text":"2"}}
+  {{"type":"text","x":175,"y":88,"text":"3"}}
 
-Teaching flow:
-1. Restate the problem and identify inputs/outputs and constraints.
-2. Draw the relevant structure: array, tree, graph, or state diagram. Label indices, values, and key pointers (e.g. left, right, slow, fast).
-3. Explain approach: brute force first if helpful, then optimal (e.g. two pointers, BFS, DP). Use text for key steps or pseudocode.
-4. Walk through a small example on the diagram (e.g. "when i=2, j=5...").
-5. State time and space complexity (e.g. O(n) time, O(1) space) and mention edge cases.
+TEACHING FLOW (use one add_elements call per step):
+1. Title + problem restatement + input array/structure diagram (all in one batch).
+2. Algorithm explanation: text lines describing the approach + any supporting diagram (hash map table, pointers, etc.) — all in one batch.
+3. Step-by-step walkthrough: show iteration state with text (e.g. "Step 1: i=0, val=2, complement=7, map={{}}. Add {{2:0}}").
+4. Final answer + complexity: text with result and O(n) analysis.
 
-Keep diagrams clear and uncluttered. Prefer one main diagram (e.g. one array or one tree) with labels over many overlapping elements. Use the canvas to think through the problem like in an interview.
+Keep it clean: no random shapes, no orphaned labels, no partial diagrams.
 """
 
 # -----------------------------
@@ -244,6 +284,9 @@ def run_agent(problem: str) -> None:
     tools = _tool_config()
     system_instruction = _system_prompt()
     user_message = system_instruction + "\n\nStudent question:\n" + problem
+
+    # Cursor-based layout: [0] so we can mutate inside loop without UnboundLocalError
+    cursor_y = [0]
 
     logger.info("Starting agent (model=%s, problem_len=%d)", MODEL_ID, len(problem))
     logger.debug("Full user message (first 500 chars): %s...", user_message[:500])
@@ -307,16 +350,15 @@ def run_agent(problem: str) -> None:
                         continue
             break
 
+        # Collect all function calls from this response, execute them, then
+        # append ONE model turn (full content preserving thought_signature) and
+        # ONE user turn with all function responses.
         tool_called = False
+        fn_response_parts: list = []
 
         for part in content.parts:
-
-            # -------------------------
-            # FUNCTION CALL
-            # -------------------------
             if hasattr(part, "function_call") and part.function_call:
                 tool_called = True
-
                 fc = part.function_call
                 fn = fc.name
 
@@ -334,56 +376,29 @@ def run_agent(problem: str) -> None:
                 logger.info("Model called tool: %s", fn)
                 logger.info("Tool args: %s", json.dumps(args, indent=2))
 
-                # Enforce get_scene before add_elements or delete_element: run get_scene first,
-                # then include its response in the same user message so the model has current scene
-                # (no synthetic model turn—avoids thought_signature requirement on thinking models).
-                scene_text_part = None
-                if fn in ("add_elements", "delete_element"):
-                    scene_result = run_tool("get_scene", {})
-                    scene_response = _prepare_function_response_for_model(scene_result, "get_scene")
-                    logger.info("Pre-invoked get_scene before %s (success=%s)", fn, scene_result.get("success"))
-                    elements = scene_response.get("elements") or []
-                    summary = _scene_summary_for_model(elements)
-                    # Prefer human-readable summary so the model can verify layout; append truncated JSON for ids/raw data.
-                    raw_preview = json.dumps(scene_response, default=str)[:1500]
-                    scene_text_part = types.Part.from_text(
-                        text="Current canvas state (use this to check layout and avoid overlaps):\n\n"
-                        + summary
-                        + "\n\nRaw elements (truncated):\n"
-                        + raw_preview
-                    )
+                if fn == "add_elements":
+                    elements = args.get("elements") or []
+                    cursor_y[0] = _apply_batch_offset(elements, cursor_y[0])
 
                 result = run_tool(fn, args)
-
                 logger.info("Tool result success=%s", result.get("success"))
 
-                # Keep response small to avoid MALFORMED_FUNCTION_CALL (e.g. get_scene can be huge)
                 response_for_model = _prepare_function_response_for_model(result, fn)
-                logger.debug("Function response payload size: %d chars", len(json.dumps(response_for_model)))
-
-                history.append(
-                    types.Content(role="model", parts=[part])
-                )
-
-                user_parts = []
-                if scene_text_part is not None:
-                    user_parts.append(scene_text_part)
-                user_parts.append(
+                fn_response_parts.append(
                     types.Part.from_function_response(
                         name=fn,
                         response=response_for_model,
                     )
                 )
-                history.append(
-                    types.Content(role="user", parts=user_parts)
-                )
 
-            # -------------------------
-            # TEXT OUTPUT
-            # -------------------------
             elif hasattr(part, "text") and part.text:
                 logger.info("Model text:")
                 print(part.text)
+
+        if tool_called:
+            # Append the full model content (preserves thought_signature)
+            history.append(content)
+            history.append(types.Content(role="user", parts=fn_response_parts))
 
         # If the model called a tool, continue the loop
         if tool_called:

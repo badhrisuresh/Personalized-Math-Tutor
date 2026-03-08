@@ -826,6 +826,18 @@ const stopShareScreenButton = document.getElementById("stopShareScreenButton");
 const screenCaptureVideo = document.getElementById("screenCaptureVideo");
 
 async function startShareScreen() {
+  if (!navigator.mediaDevices?.getDisplayMedia) {
+    const isInsecure = !navigator.mediaDevices;
+    let msg = isInsecure
+      ? 'Screen sharing requires a secure context (HTTPS or localhost).'
+      : 'This browser does not support screen sharing (getDisplayMedia).';
+    if (isInsecure && window.location.hostname === '0.0.0.0') {
+      msg += ' Open http://localhost:' + (window.location.port || '8000') + ' or http://127.0.0.1:' + (window.location.port || '8000') + ' instead.';
+    }
+    addSystemMessage(`Failed to share screen: ${msg}`);
+    addConsoleEntry('error', 'Share screen failed', { error: msg }, '⚠️', 'system');
+    return;
+  }
   try {
     screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true });
     screenCaptureVideo.srcObject = screenStream;
